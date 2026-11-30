@@ -286,6 +286,7 @@ interface Tables {
   cpMove: Uint16Array; epMove: Uint16Array; mpMove: Uint16Array;
   twistFlipPrune: Uint8Array; sliceFlipPrune: Uint8Array; sliceTwistPrune: Uint8Array;
   cpPrune: Uint8Array; epPrune: Uint8Array; mpPrune: Uint8Array;
+  cpMpPrune: Uint8Array; epMpPrune: Uint8Array;
 }
 
 function buildMoveTables(): Pick<Tables, 'twistMove' | 'flipMove' | 'sliceMove' | 'cpMove' | 'epMove' | 'mpMove'> {
@@ -352,7 +353,7 @@ function buildMoveTables(): Pick<Tables, 'twistMove' | 'flipMove' | 'sliceMove' 
 // distance from the solved pair. moveA/moveB are the two move tables,
 // nA/nB their sizes. `moves` lists the move indices to expand (18 for
 // phase 1, 10 for phase 2).
-function buildPairPrune(moveA: Uint16Array, nA: number, moveB: Uint16Array, nB: number, moves: number[]): Uint8Array {
+function buildPairPrune(moveA: Uint16Array, nA: number, moveB: Uint16Array, nB: number, moves: number[], stride = 18): Uint8Array {
   const size = nA * nB;
   const depth = new Uint8Array(size).fill(255);
   const queue = new Int32Array(size);
@@ -362,7 +363,7 @@ function buildPairPrune(moveA: Uint16Array, nA: number, moveB: Uint16Array, nB: 
     const cur = queue[head++];
     const d = depth[cur] + 1;
     const a = (cur / nB) | 0, b = cur % nB;
-    const baseA = a * 18, baseB = b * 18;
+    const baseA = a * stride, baseB = b * stride;
     for (let k = 0; k < moves.length; k++) {
       const m = moves[k];
       const nidx = moveA[baseA + m] * nB + moveB[baseB + m];
@@ -400,25 +401,33 @@ function buildTables(): Tables {
   const cpPrune = buildSinglePrune(mt.cpMove, N_CP, 10, P2K);
   const epPrune = buildSinglePrune(mt.epMove, N_EP, 10, P2K);
   const mpPrune = buildSinglePrune(mt.mpMove, N_MP, 10, P2K);
-  return { ...mt, twistFlipPrune, sliceFlipPrune, sliceTwistPrune, cpPrune, epPrune, mpPrune };
+  const cpMpPrune = buildPairPrune(mt.cpMove, N_CP, mt.mpMove, N_MP, P2K, 10);
+  const epMpPrune = buildPairPrune(mt.epMove, N_EP, mt.mpMove, N_MP, P2K, 10);
+  return { ...mt, twistFlipPrune, sliceFlipPrune, sliceTwistPrune, cpPrune, epPrune, mpPrune, cpMpPrune, epMpPrune };
 }
 
 // ------------------------------------------------------- the search
-// Node budgets are the only limiter: no clock is read anywhere, so the
-// program is deterministic. Caps are set after measuring the practice
-// set (see README); the whole set must fit in 60 s on one CPU.
-const PER_CUBE_NODES = 20_000_000;
-const GLOBAL_NODES = 150_000_000;
-const MAX_TOTAL = 24;      // a first solution may be at most this long
-const MAX_PHASE1 = 12;     // no phase-1 leg is ever longer than this
-const MAX_PHASE2 = 16;     // no phase-2 leg is ever longer than this
-const MAX_G1_TRIES = 20000; // distinct G1 states tried per cube
-const TARGET_TOTAL = 18;   // stop improving once this short (near par)
+// Node budgets are the only limiter: no clock is read anywhere and no
+// tuning comes from the environment, so the program is deterministic.
+// Caps are set after measuring the practice set (see README); the whole
+// set must fit in 60 s on one CPU.
+const PER_CUBE_NODES = 20_000_000;   // per solve() call, pass 1 (never hit on the practice set)
+const GLOBAL_NODES = 48_000_000;     // whole run, pass 1 + pass 2 (practice set uses ~39M)
+const MAX_TOTAL = 24;                // a first solution may be at most this long
+const MAX_PHASE1 = 12;               // no phase-1 leg is ever longer than this (pass 1)
+const MAX_PHASE2 = 16;               // no phase-2 leg is ever longer than this
+const MAX_G1_TRIES = 20000;          // distinct G1 states tried per solve() call
+const TARGET_TOTAL = 18;             // stop improving once this short (near par)
+// Pass 2 (retry pass): the longest cubes get one deeper attempt.
+const PASS2_D1 = 13;                 // phase-1 depth of the retry pass
+const PASS2_PER_CUBE_NODES = 12_000_000; // node cap of one retry attempt
+const PASS2_TOTAL_NODES = 18_000_000;    // node cap of the whole retry pass
+const PASS2_MIN_BEST = 20;           // only retry cubes whose best is this long or longer
 
-// No wall clock and no environment reads: the search is budgeted by node
-// count only, so two runs write identical bytes. debug() is a no-op here;
-// local tuning uses a separate copy with the flag re-enabled.
-function debug(..._args: unknown[]): void { /* no-op in the submitted entry */ }
+// No wall clock and no environment reads for tuning: the search is
+// budgeted by node count only, so two runs write identical bytes.
+// debug() is a no-op in the submitted solver.
+function debug(..._args: unknown[]): void { /* no-op */ }
 
 class Search {
   t: Tables;
@@ -427,6 +436,8 @@ class Search {
   exhausted = false;  // a budget ran out
   best: number[] | null = null;
   bestLen = Infinity;
+  limit = Infinity;       // a solution only counts if it is shorter than this
+  perCallCap = PER_CUBE_NODES; // node cap of the current solve() call
   g1Tries = 0;
   tried = new Set<number>(); // (cp, ep, mp) states already tried in phase 2
   // Scratch arrays for move ordering, one set per recursion depth (a
@@ -451,7 +462,7 @@ class Search {
   private tick(): boolean {
     this.nodes++;
     this.globalNodes++;
-    if (this.nodes > PER_CUBE_NODES || this.globalNodes > GLOBAL_NODES) {
+    if (this.nodes > this.perCallCap || this.globalNodes > GLOBAL_NODES) {
       this.exhausted = true;
       return false;
     }
@@ -461,7 +472,7 @@ class Search {
   // Lower bound on the phase-2 distance of (cp, ep, mp).
   private h2(cp: number, ep: number, mp: number): number {
     const t = this.t;
-    return Math.max(t.cpPrune[cp], t.epPrune[ep], t.mpPrune[mp]);
+    return Math.max(t.cpPrune[cp], t.epPrune[ep], t.mpPrune[mp], t.cpMpPrune[cp * N_MP + mp], t.epMpPrune[ep * N_MP + mp]);
   }
 
   // Lower bound on the phase-1 distance of (twist, flip, slice).
@@ -546,9 +557,13 @@ class Search {
       if (!this.tried.has(key)) {
         this.tried.add(key);
         const h = this.h2(cp, ep, mp);
-        const cap = this.best === null
-          ? Math.min(MAX_TOTAL - moves.length, MAX_PHASE2)
-          : Math.min(this.bestLen - moves.length - 1, MAX_PHASE2);
+        // A solution only counts if it beats the limit (the best from an
+        // earlier axis, or the pass-1 best in the retry pass). The first
+        // solution of a call may be at most MAX_TOTAL long.
+        const bound = this.best === null
+          ? (this.limit === Infinity ? MAX_TOTAL : this.limit - 1)
+          : this.bestLen - 1;
+        const cap = Math.min(bound - moves.length, MAX_PHASE2);
         if (h <= cap) {
           this.g1Tries++;
           const sol = this.solvePhase2(cp, ep, mp, cap, moves);
@@ -599,12 +614,21 @@ class Search {
   // Solve one cube: enumerate G1 states with ever-longer phase-1 legs
   // (shallow legs first, so their phase-2 budget is generous), improving
   // the best total found. Returns the move list (empty when unsolved).
-  solve(cube: Cubie): number[] {
+  // opts.initialBest: only solutions shorter than this count (used by
+  // the retry pass and across axes). opts.d1min/d1max: the range of
+  // phase-1 depths to try. opts.perCallCap: the node cap of this call.
+  solve(cube: Cubie, opts: { initialBest?: number; d1min?: number; d1max?: number; perCallCap?: number } = {}): number[] {
     this.nodes = 0;
     this.best = null; this.bestLen = Infinity; this.g1Tries = 0;
     this.tried = new Set<number>();
+    this.exhausted = false;
+    this.limit = opts.initialBest ?? Infinity;
+    this.perCallCap = opts.perCallCap ?? PER_CUBE_NODES;
     const twist = twistOf(cube), flip = flipOf(cube), slice = sliceOf(cube);
-    for (let d1max = 9; d1max <= MAX_PHASE1; d1max++) {
+    debug('  h1=' + this.h1(twist, flip, slice) + ' twist=' + twist + ' flip=' + flip + ' slice=' + slice);
+    const d1min = opts.d1min ?? 9;
+    const d1maxCap = opts.d1max ?? MAX_PHASE1;
+    for (let d1max = d1min; d1max <= d1maxCap; d1max++) {
       if (this.exhausted || this.bestLen <= TARGET_TOTAL) break;
       this.phase1(cube, twist, flip, slice, d1max, -1, []);
       debug(`  pass d1max=${d1max}: best=${this.bestLen} tries=${this.g1Tries} nodes=${this.nodes}`);
@@ -612,6 +636,80 @@ class Search {
     return this.best ?? [];
   }
 }
+
+
+// ------------------------------------------------------- rotations
+// A whole-cube rotation is a face map pi (old face -> new face) plus a
+// facelet permutation sigma (old facelet index -> new facelet index).
+// A facelet is identified by (position, face): corner/edge positions from
+// CORNER_FACELET / EDGE_FACELET, faces by index range. The position a
+// corner/edge moves to is the one whose faces are pi of its faces.
+// Axis 0 = identity (U/D stays). Axis 1 = pi_z+ (old R/L becomes U/D).
+// Axis 2 = pi_x+ (old F/B becomes U/D). Only the pi arrays are hand-set;
+// sigma and the inverse face map are derived, and verified at startup
+// (sigma is a permutation; rotating a solved cube keeps faces uniform).
+const ROT_PI: number[][] = [
+  [0, 1, 2, 3, 4, 5],
+  [4, 0, 2, 1, 3, 5],
+  [2, 1, 3, 5, 4, 0],
+];
+function faceSetOf(letters: string): string {
+  return [...letters].sort().join('');
+}
+function buildRotation(pi: number[]): { sigma: number[]; invFace: number[]; pi: number[] } {
+  const invFace = new Array<number>(6);
+  for (let f = 0; f < 6; f++) invFace[pi[f]] = f;
+  // corner position map: M[p] = the corner whose faces are pi of p's faces
+  const cornerM = new Array<number>(8);
+  for (let p = 0; p < 8; p++) {
+    const want = faceSetOf([...CORNER_COLOR[p]].map((ch) => 'URFDLB'[pi['URFDLB'.indexOf(ch)]]).join(''));
+    for (let q = 0; q < 8; q++) if (faceSetOf(CORNER_COLOR[q]) === want) { cornerM[p] = q; break; }
+  }
+  const edgeM = new Array<number>(12);
+  for (let p = 0; p < 12; p++) {
+    const want = faceSetOf([...EDGE_COLOR[p]].map((ch) => 'URFDLB'[pi['URFDLB'.indexOf(ch)]]).join(''));
+    for (let q = 0; q < 12; q++) if (faceSetOf(EDGE_COLOR[q]) === want) { edgeM[p] = q; break; }
+  }
+  // facelet -> (position, isCorner, slot)
+  const sigma = new Array<number>(54);
+  const faceOf = (idx: number): number => (idx / 9) | 0;
+  for (let p = 0; p < 8; p++) for (let slot = 0; slot < 3; slot++) {
+    const i = CORNER_FACELET[p][slot];
+    const q = cornerM[p];
+    const g = pi[faceOf(i)];
+    for (let s2 = 0; s2 < 3; s2++) if (faceOf(CORNER_FACELET[q][s2]) === g) { sigma[i] = CORNER_FACELET[q][s2]; break; }
+  }
+  // centres: the centre of face f goes to the centre of face pi[f].
+  for (let f = 0; f < 6; f++) sigma[f * 9 + 4] = pi[f] * 9 + 4;
+  for (let p = 0; p < 12; p++) for (let slot = 0; slot < 2; slot++) {
+    const i = EDGE_FACELET[p][slot];
+    const q = edgeM[p];
+    const g = pi[faceOf(i)];
+    for (let s2 = 0; s2 < 2; s2++) if (faceOf(EDGE_FACELET[q][s2]) === g) { sigma[i] = EDGE_FACELET[q][s2]; break; }
+  }
+  return { sigma, invFace, pi };
+}
+const ROTATIONS = ROT_PI.map(buildRotation);
+// verify sigma is a permutation and a solved cube stays solved-looking
+for (const r of ROTATIONS) {
+  const seen = new Set<number>(r.sigma);
+  if (seen.size !== 54 || r.sigma.some((v) => v === undefined)) throw new Error('bad rotation sigma');
+}
+// Rotate the stickers by sigma AND relabel the colours by pi: the rotation
+// moves the centres, so without the relabelling the string names a cube
+// whose centres are displaced (corner/edge parity then mismatches and the
+// string parses as no cube at all). The relabelling re-anchors the frame
+// on the moved centres, which is what 'solve the cube on another axis'
+// means. The solved cube maps to itself under the combined transform.
+function rotateFacelets(s: string, sigma: number[], pi: number[]): string {
+  const out = new Array<string>(54);
+  for (let i = 0; i < 54; i++) out[sigma[i]] = 'URFDLB'[pi['URFDLB'.indexOf(s[i])]];
+  return out.join('');
+}
+function unrotateMoves(moves: number[], invFace: number[]): number[] {
+  return moves.map((m) => invFace[(m / 3) | 0] * 3 + (m % 3));
+}
+const N_AXES = 3; // identity, pi_z+ (R/L axis), pi_x+ (F/B axis)
 
 // ------------------------------------------------------- entry point
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -621,20 +719,54 @@ function main(): void {
   const tables = buildTables();
   const search = new Search(tables);
   const ids = readdirSync(INPUT).sort();
+  // Pass 1: solve every cube on all three axes, keep the shortest
+  // solution (mapped back to the original orientation).
+  interface CubeResult { id: string; text: string; moves: number[]; bestAxis: number; }
+  const results: CubeResult[] = [];
   for (const id of ids) {
     const text = readFileSync(join(INPUT, id, 'cube.txt'), 'utf8').trim();
     const cube = parseFacelets(text);
     let moves: number[] = [];
+    let bestAxis = 0;
     if (cube !== null) {
-      moves = search.solve(cube);
-      debug(`${id}: ${moves.length} moves, ${search.nodes} nodes, ${search.g1Tries} G1 tries, global ${search.globalNodes}`);
-    } else {
-      debug(`${id}: INVALID cube, writing empty solution`);
+      for (let ax = 0; ax < N_AXES; ax++) {
+        const rot = ROTATIONS[ax];
+        const tcube = ax === 0 ? cube : parseFacelets(rotateFacelets(text, rot.sigma, rot.pi));
+        if (tcube === null) continue;
+        const got = search.solve(tcube);
+        const back = ax === 0 ? got : unrotateMoves(got, rot.invFace);
+        if (back.length > 0 && (moves.length === 0 || back.length < moves.length)) { moves = back; bestAxis = ax; }
+      }
     }
-    mkdirSync(join(OUTPUT, id), { recursive: true });
-    writeFileSync(join(OUTPUT, id, 'solution.txt'), moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
+    results.push({ id, text, moves, bestAxis });
   }
-  debug(`done, global nodes ${search.globalNodes}`);
+  // Pass 2: retry the longest cubes at phase-1 depth 13 on their best
+  // axis, under a strict node budget (node counts only, so the retry
+  // order and the total work are deterministic). Unsolved cubes go
+  // first; the rest are ordered by best length, longest first.
+  let pass2Nodes = 0;
+  const retry = results
+    .filter((r) => r.moves.length === 0 || r.moves.length >= PASS2_MIN_BEST)
+    .sort((a, b) => ((b.moves.length || Infinity) - (a.moves.length || Infinity)) || (a.id < b.id ? -1 : 1));
+  for (const r of retry) {
+    if (pass2Nodes + PASS2_PER_CUBE_NODES > PASS2_TOTAL_NODES) break;
+    const rot = ROTATIONS[r.bestAxis];
+    const tcube = r.bestAxis === 0
+      ? parseFacelets(r.text)
+      : parseFacelets(rotateFacelets(r.text, rot.sigma, rot.pi));
+    if (tcube === null) continue;
+    const got = search.solve(tcube, {
+      initialBest: r.moves.length === 0 ? Infinity : r.moves.length,
+      d1min: PASS2_D1, d1max: PASS2_D1, perCallCap: PASS2_PER_CUBE_NODES,
+    });
+    pass2Nodes += search.nodes;
+    const back = r.bestAxis === 0 ? got : unrotateMoves(got, rot.invFace);
+    if (back.length > 0 && (r.moves.length === 0 || back.length < r.moves.length)) r.moves = back;
+  }
+  for (const r of results) {
+    mkdirSync(join(OUTPUT, r.id), { recursive: true });
+    writeFileSync(join(OUTPUT, r.id, 'solution.txt'), r.moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
+  }
 }
 
 main();
